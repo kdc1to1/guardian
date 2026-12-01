@@ -5,7 +5,7 @@ import {
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import {
   doc, getDoc, setDoc, addDoc, updateDoc, deleteDoc, collection,
-  query, orderBy, onSnapshot, serverTimestamp, increment, Timestamp, writeBatch, deleteField
+  query, orderBy, onSnapshot, serverTimestamp, increment, Timestamp, writeBatch, deleteField, getDocs
 } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
 import {
   KIND_ORDER, KIND_LABELS, statusInfo, toMillis, fmtDateTime, esc, sortContent, categorySummary,
@@ -471,6 +471,181 @@ async function migrateSecrets() {
 }
 document.getElementById("btnMigrateSecrets").addEventListener("click", async () => {
   try { await migrateSecrets(); } catch (err) { toast("সমস্যা হয়েছে: " + err.message); }
+});
+
+/* ---------------- ব্যাকআপ ও রিস্টোর (JSON) ---------------- */
+const BACKUP_CONTENT_COLS = ["activities", "poems", "stories", "manners", "duas", "tools", "contentSecrets", "siteContent", "paymentMethods"];
+const BACKUP_USER_COLS = ["guardians", "children", "contentReports", "orders", "paymentRequests"];
+const BACKUP_ALL_COLS = [...BACKUP_CONTENT_COLS, ...BACKUP_USER_COLS];
+const COL_LABELS = {
+  activities: "এক্টিভিটি", poems: "কবিতা", stories: "গল্প", manners: "আদব শিষ্টাচার", duas: "সূরা ও দুআ",
+  tools: "টুলস", contentSecrets: "সুরক্ষিত লিংক", siteContent: "নিয়মাবলী/ফি/শিশুদের জানুন", paymentMethods: "পেমেন্ট নাম্বার",
+  guardians: "গার্ডিয়ান", children: "শিশু", contentReports: "কনটেন্ট রিপোর্ট", orders: "অর্ডার", paymentRequests: "পেমেন্ট রিকুয়েস্ট",
+};
+
+function encodeValue(v) {
+  if (v === null || v === undefined) return null;
+  if (v instanceof Timestamp) return { __ts: v.toMillis() };
+  if (Array.isArray(v)) return v.map(encodeValue);
+  if (typeof v === "object") {
+    const o = {};
+    Object.keys(v).forEach(k => { o[k] = encodeValue(v[k]); });
+    return o;
+  }
+  return v;
+}
+function decodeValue(v) {
+  if (v === null) return null;
+  if (Array.isArray(v)) return v.map(decodeValue);
+  if (typeof v === "object") {
+    const keys = Object.keys(v);
+    if (keys.length === 1 && keys[0] === "__ts" && typeof v.__ts === "number") return Timestamp.fromMillis(v.__ts);
+    const o = {};
+    keys.forEach(k => { o[k] = decodeValue(v[k]); });
+    return o;
+  }
+  return v;
+}
+
+function getLastBackup() {
+  try { return Number(localStorage.getItem("kdcLastBackup") || 0); } catch (e) { return 0; }
+}
+function setLastBackup() {
+  try { localStorage.setItem("kdcLastBackup", String(Date.now())); } catch (e) {}
+}
+function updateBackupReminder() {
+  const last = getLastBackup();
+  const days = last ? Math.floor((Date.now() - last) / 86400000) : null;
+  let cls = "notice-box", msg;
+  if (last === 0) msg = "⚠️ এই ডিভাইস/ব্রাউজার থেকে এখনো কোনো ব্যাকআপ নেওয়া হয়নি। এখনই একটা ব্যাকআপ নিয়ে রাখুন।";
+  else if (days > 14) msg = `⚠️ শেষ ব্যাকআপ নেওয়া হয়েছে ${days} দিন আগে। নতুন ব্যাকআপ নেওয়ার সময় হয়েছে।`;
+  else msg = `✅ শেষ ব্যাকআপ: ${days === 0 ? "আজ" : days + " দিন আগে"}।`;
+  ["backupReminder", "backupLast"].forEach(id => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.className = cls;
+    el.innerHTML = esc(msg) + (id === "backupReminder" ? ` <a href="#" id="goBackupTab" style="font-weight:700;">ব্যাকআপ ট্যাবে যান →</a>` : "");
+  });
+  const link = document.getElementById("goBackupTab");
+  if (link) link.addEventListener("click", (e) => { e.preventDefault(); showScreen("a-backup"); });
+}
+updateBackupReminder();
+
+async function buildBackup(cols, onProgress) {
+  const out = { app: "KDC-backup", version: 1, createdAt: new Date().toISOString(), collections: {} };
+  for (const c of cols) {
+    onProgress && onProgress(`${COL_LABELS[c]} পড়া হচ্ছে...`);
+    const snap = await getDocs(collection(db, c));
+    out.collections[c] = {};
+    snap.forEach(d => { out.collections[c][d.id] = encodeValue(d.data()); });
+  }
+  return out;
+}
+
+document.getElementById("btnBackupDownload").addEventListener("click", async () => {
+  const cols = [];
+  if (document.getElementById("bkDlContent").checked) cols.push(...BACKUP_CONTENT_COLS);
+  if (document.getElementById("bkDlUsers").checked) cols.push(...BACKUP_USER_COLS);
+  if (!cols.length) { toast("অন্তত একটি ধরন বেছে নিন"); return; }
+  const btn = document.getElementById("btnBackupDownload");
+  btn.disabled = true;
+  try {
+    const backup = await buildBackup(cols, (m) => { btn.textContent = m; });
+    const blob = new Blob([JSON.stringify(backup)], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `kdc-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    setLastBackup();
+    updateBackupReminder();
+    const total = Object.values(backup.collections).reduce((s, c) => s + Object.keys(c).length, 0);
+    toast(`ব্যাকআপ ডাউনলোড হয়েছে (${total} টি ডকুমেন্ট)`);
+  } catch (err) {
+    toast("ব্যাকআপ নেওয়া যায়নি: " + err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "📥 ব্যাকআপ ফাইল ডাউনলোড করুন";
+  }
+});
+
+let pendingBackup = null;
+document.getElementById("bkFile").addEventListener("change", async (e) => {
+  const summary = document.getElementById("bkSummary");
+  pendingBackup = null;
+  summary.innerHTML = "";
+  const file = e.target.files[0];
+  if (!file) return;
+  try {
+    const data = JSON.parse(await file.text());
+    if (!data || data.app !== "KDC-backup" || !data.collections || typeof data.collections !== "object") {
+      throw new Error("এটি KDC ব্যাকআপ ফাইল নয়");
+    }
+    pendingBackup = data;
+    const lines = BACKUP_ALL_COLS
+      .filter(c => data.collections[c])
+      .map(c => `${COL_LABELS[c]}: <b>${Object.keys(data.collections[c]).length}</b>`);
+    summary.innerHTML = `📄 ব্যাকআপের তারিখ: <b>${esc(new Date(data.createdAt).toLocaleString("bn-BD"))}</b><br>${lines.join(" · ") || "কোনো ডাটা নেই"}`;
+  } catch (err) {
+    summary.innerHTML = `<span style="color:var(--coral-deep);">❌ ফাইল পড়া যায়নি: ${esc(err.message)}</span>`;
+  }
+});
+
+async function commitInBatches(ops, onProgress) {
+  const SIZE = 400;
+  for (let i = 0; i < ops.length; i += SIZE) {
+    const batch = writeBatch(db);
+    ops.slice(i, i + SIZE).forEach(op => op(batch));
+    await batch.commit();
+    onProgress && onProgress(Math.min(i + SIZE, ops.length), ops.length);
+  }
+}
+
+document.getElementById("btnBackupImport").addEventListener("click", async () => {
+  if (!pendingBackup) { toast("আগে একটি ব্যাকআপ ফাইল বেছে নিন"); return; }
+  const cols = [];
+  if (document.getElementById("bkImContent").checked) cols.push(...BACKUP_CONTENT_COLS);
+  if (document.getElementById("bkImUsers").checked) cols.push(...BACKUP_USER_COLS);
+  const targets = cols.filter(c => pendingBackup.collections[c]);
+  if (!targets.length) { toast("বেছে নেওয়া ধরনের কোনো ডাটা ফাইলে নেই"); return; }
+  const replace = document.getElementById("bkReplace").checked;
+  const counts = targets.map(c => `${COL_LABELS[c]}: ${Object.keys(pendingBackup.collections[c]).length}`).join(", ");
+
+  let msg = `এই ব্যাকআপ থেকে রিস্টোর হবে:\n${counts}\n\nএকই আইডির বর্তমান ডাটা ব্যাকআপের অবস্থায় ফিরে যাবে (নতুন পরিবর্তন হারাবে)।`;
+  if (replace) msg += `\n\n⚠️ "পুরো রিপ্লেস" চালু: ব্যাকআপে নেই এমন বর্তমান ডাটা এই ধরনগুলো থেকে মুছে যাবে।`;
+  msg += "\n\nচালিয়ে যাবেন?";
+  if (!confirm(msg)) return;
+  if (replace && !confirm("সত্যিই নিশ্চিত? মুছে যাওয়া ডাটা আর ফেরত আনা যাবে না (আজকের একটি ব্যাকআপ আগে নামিয়ে নেওয়া ভালো)।")) return;
+
+  const btn = document.getElementById("btnBackupImport");
+  const prog = document.getElementById("bkProgress");
+  btn.disabled = true;
+  try {
+    let written = 0, deleted = 0;
+    for (const c of targets) {
+      const entries = Object.entries(pendingBackup.collections[c]).filter(([, v]) => v && typeof v === "object");
+      const ops = entries.map(([id, data]) => (batch) => batch.set(doc(db, c, id), decodeValue(data)));
+      await commitInBatches(ops, (n, total) => { prog.textContent = `${COL_LABELS[c]} লেখা হচ্ছে... (${n}/${total})`; });
+      written += entries.length;
+
+      if (replace) {
+        const keep = new Set(entries.map(([id]) => id));
+        const snap = await getDocs(collection(db, c));
+        const delOps = [];
+        snap.forEach(d => { if (!keep.has(d.id)) delOps.push((batch) => batch.delete(doc(db, c, d.id))); });
+        await commitInBatches(delOps, (n, total) => { prog.textContent = `${COL_LABELS[c]} থেকে বাড়তি ডাটা মোছা হচ্ছে... (${n}/${total})`; });
+        deleted += delOps.length;
+      }
+    }
+    prog.innerHTML = `✅ রিস্টোর সম্পন্ন — ${written} টি ডকুমেন্ট লেখা হয়েছে${replace ? `, ${deleted} টি বাড়তি ডকুমেন্ট মোছা হয়েছে` : ""}।`;
+    toast("রিস্টোর সম্পন্ন হয়েছে");
+  } catch (err) {
+    prog.innerHTML = `<span style="color:var(--coral-deep);">❌ মাঝপথে সমস্যা হয়েছে: ${esc(err.message)} — আবার চেষ্টা করুন (একই ফাইল আবার দিলে ক্ষতি নেই)।</span>`;
+  } finally {
+    btn.disabled = false;
+  }
 });
 
 /* ---------------- DELEGATED CLICK HANDLERS ---------------- */

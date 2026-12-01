@@ -21,9 +21,10 @@ service cloud.firestore {
     // গার্ডিয়ান প্রোফাইল
     match /guardians/{uid} {
       allow read: if isOwner(uid) || isAdmin();
-      allow create: if isOwner(uid)
+      // এডমিন ব্যাকআপ থেকে রিস্টোরের সময় মুছে যাওয়া ডকুমেন্ট আবার তৈরি করতে পারবে
+      allow create: if isAdmin() || (isOwner(uid)
         && request.resource.data.isPremium == false
-        && !request.resource.data.keys().hasAny(['premiumUntil', 'premiumPlan', 'premiumSince', 'premiumCycle']);
+        && !request.resource.data.keys().hasAny(['premiumUntil', 'premiumPlan', 'premiumSince', 'premiumCycle']));
       // গার্ডিয়ান প্রিমিয়াম-সংক্রান্ত কোনো ফিল্ড নিজে বদলাতে পারবে না
       allow update: if isAdmin() || (isOwner(uid)
         && !request.resource.data.diff(resource.data).affectedKeys()
@@ -34,7 +35,7 @@ service cloud.firestore {
     // শিশুর তথ্য
     match /children/{childId} {
       allow read: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid);
-      allow create: if isSignedIn() && request.resource.data.guardianUid == request.auth.uid;
+      allow create: if isAdmin() || (isSignedIn() && request.resource.data.guardianUid == request.auth.uid);
       allow update: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid);
       allow delete: if isAdmin();
     }
@@ -58,7 +59,7 @@ service cloud.firestore {
     // কনটেন্টভিত্তিক অগ্রগতি রিপোর্ট — গার্ডিয়ান নিজের শিশুরটা লিখতে/পড়তে পারবে, এডমিন সবগুলো দেখতে পারবে
     match /contentReports/{id} {
       allow read: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid);
-      allow create: if isSignedIn() && request.resource.data.guardianUid == request.auth.uid;
+      allow create: if isAdmin() || (isSignedIn() && request.resource.data.guardianUid == request.auth.uid);
       allow update: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid && request.resource.data.guardianUid == request.auth.uid);
       allow delete: if isAdmin();
     }
@@ -68,11 +69,11 @@ service cloud.firestore {
       allow read: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid);
       // প্রিমিয়াম চালু থাকলে নতুন রিকুয়েস্ট করা যাবে না; রিকুয়েস্টের আইডি (গার্ডিয়ান_মেয়াদ_চক্র) নির্দিষ্ট,
       // তাই একই মেয়াদে দ্বিতীয়বার তৈরি করা যায় না
-      allow create: if isSignedIn()
+      allow create: if isAdmin() || (isSignedIn()
         && request.resource.data.guardianUid == request.auth.uid
         && request.resource.data.status == 'pending'
         && request.resource.data.plan in ['y1', 'y2', 'y3', 'lifetime']
-        && !premiumActive();
+        && !premiumActive());
       // বাতিল হওয়া রিকুয়েস্ট গার্ডিয়ান আবার 'pending' করে পাঠাতে পারবে
       allow update: if isAdmin() || (isSignedIn()
         && resource.data.guardianUid == request.auth.uid
@@ -90,7 +91,7 @@ service cloud.firestore {
     // টুলস অর্ডার
     match /orders/{id} {
       allow read: if isAdmin() || (isSignedIn() && resource.data.guardianUid == request.auth.uid);
-      allow create: if isSignedIn() && request.resource.data.guardianUid == request.auth.uid;
+      allow create: if isAdmin() || (isSignedIn() && request.resource.data.guardianUid == request.auth.uid);
       allow update: if isAdmin();
       allow delete: if isAdmin();
     }
